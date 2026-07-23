@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<title>محرر Timeline</title>
+<style>
+  :root{--bg:#1a1b20;--panel:#242530;--track:#2a2b36;--border:#3a3b47;--accent:#6c8cff;--text:#e8e8ec;}
+  *{box-sizing:border-box;}
+  body{margin:0;font-family:'Segoe UI',Tahoma,sans-serif;background:var(--bg);color:var(--text);height:100vh;display:flex;flex-direction:column;overflow:hidden;}
+  #toolbar{background:var(--panel);padding:8px 12px;display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--border);flex-wrap:wrap;}
+  button{background:#33343d;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:12px;}
+  button:hover{background:var(--accent);color:#fff;}
+  label{font-size:12px;color:#aaa;}
+  input[type=range]{width:100px;}
+  #time{font-size:12px;color:var(--accent);font-family:monospace;min-width:70px;}
+  #wrap{flex:1;display:flex;overflow:hidden;}
+  #trackHeaders{width:130px;background:var(--panel);border-left:1px solid var(--border);overflow-y:auto;}
+  .trackHeader{height:64px;border-bottom:1px solid var(--border);padding:6px;font-size:12px;display:flex;flex-direction:column;justify-content:center;gap:4px;}
+  .trackHeader input{width:100%;background:#33343d;color:var(--text);border:1px solid var(--border);border-radius:4px;font-size:11px;padding:2px 4px;}
+  #timelineScroll{flex:1;overflow:auto;position:relative;}
+  #ruler{height:26px;background:#20212a;position:sticky;top:0;z-index:5;border-bottom:1px solid var(--border);position:relative;}
+  .rulerTick{position:absolute;top:0;font-size:9px;color:#888;border-right:1px solid #3a3b47;height:100%;padding-right:3px;padding-top:8px;}
+  #tracksArea{position:relative;}
+  .track{height:64px;border-bottom:1px solid var(--border);position:relative;background:var(--track);background-image:repeating-linear-gradient(90deg, #34353f 0 1px, transparent 1px 100%);}
+  .clip{position:absolute;top:6px;height:52px;border-radius:6px;background:linear-gradient(180deg,#6c8cff,#4a63c9);cursor:grab;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.4);border:1px solid #2e3f9e;}
+  .clip.selected{outline:2px solid #fff;}
+  .clip .label{font-size:11px;padding:4px 6px;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;}
+  .clip .handle{position:absolute;top:0;bottom:0;width:8px;cursor:ew-resize;}
+  .clip .handle.left{right:0;}
+  .clip .handle.right{left:0;}
+  #playhead{position:absolute;top:0;bottom:0;width:2px;background:#ff5a5a;z-index:10;pointer-events:none;}
+  #playhead::before{content:'';position:absolute;top:0;right:-5px;width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-top:8px solid #ff5a5a;}
+  #playheadHit{position:absolute;top:0;width:14px;height:26px;cursor:ew-resize;z-index:11;transform:translateX(-6px);}
+</style>
+</head>
+<body>
+<div id="toolbar">
+  <button id="addTrack">➕ مسار جديد</button>
+  <button id="addClip">➕ عنصر</button>
+  <button id="delClip">🗑️ حذف المحدد</button>
+  <span style="width:1px;background:#3a3b47;height:20px;"></span>
+  <label>تكبير الزمن</label>
+  <input type="range" id="zoom" min="30" max="200" value="80">
+  <label>الشبكة (Snap)</label>
+  <input type="range" id="gridSize" min="5" max="60" value="20">
+  <label><input type="checkbox" id="snapToggle" checked> تفعيل Snap</label>
+  <span style="flex:1"></span>
+  <span id="time">00:00.0</span>
+  <button id="playBtn">▶️ تشغيل</button>
+</div>
+
+<div id="wrap">
+  <div id="trackHeaders"></div>
+  <div id="timelineScroll">
+    <div id="ruler"></div>
+    <div id="tracksArea">
+      <div id="playhead"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const PIXELS_PER_SEC_BASE = 1; // multiplied by zoom
+let pxPerSec = 80;
+let gridSec = 0.5; // computed from gridSize slider
+let snapEnabled = true;
+let totalDuration = 60; // seconds visible timeline length
+
+let tracks = []; // {id, name}
+let clips = []; // {id, trackId, start, dur, name}
+let selectedClipId = null;
+let trackIdSeq=1, clipIdSeq=1;
+
+const trackHeaders = document.getElementById('trackHeaders');
+const tracksArea = document.getElementById('tracksArea');
+const ruler = document.getElementById('ruler');
+const playhead = document.getElementById('playhead');
+const timeLabel = document.getElementById('time');
+
+function fmtTime(s){
+  const m = Math.floor(s/60);
+  const sec = (s%60).toFixed(1);
+  return `${String(m).padStart(2,'0')}:${sec.padStart(4,'0')}`;
+}
+
+function snap(sec){
+  if(!snapEnabled) return Math.max(0, sec);
+  return Math.max(0, Math.round(sec/gridSec)*gridSec);
+}
+
+function addTrack(name){
+  const t = {id:trackIdSeq++, name: name || `مسار ${tracks.length+1}`};
+  tracks.push(t);
+  renderAll();
+}
+
+function addClip(trackId){
+  const tid = trackId ?? (tracks[0] && tracks[0].id);
+  if(!tid) return;
+  const usedInTrack = clips.filter(c=>c.trackId===tid);
+  const start = usedInTrack.length ? Math.max(...usedInTrack.map(c=>c.start+c.dur)) : 0;
+  const c = {id:clipIdSeq++, trackId:tid, start: snap(start), dur: 3, name:`عنصر ${clipIdSeq-1}`};
+  clips.push(c);
+  selectedClipId = c.id;
+  renderAll();
+}
+
+function deleteSelected(){
+  if(selectedClipId==null) return;
+  clips = clips.filter(c=>c.id!==selectedClipId);
+  selectedClipId=null;
+  renderAll();
+}
+
+function renderRuler(){
+  ruler.innerHTML='';
+  ruler.style.width = (totalDuration*pxPerSec)+'px';
+  const step = gridSec*2 < 1 ? 1 : Math.ceil(gridSec*2);
+  for(let s=0; s<=totalDuration; s+=step){
+    const tick = document.createElement('div');
+    tick.className='rulerTick';
+    tick.style.left = (s*pxPerSec)+'px';
+    tick.textContent = fmtTime(s);
+    ruler.appendChild(tick);
+  }
+}
+
+function renderTrackHeaders(){
+  trackHeaders.innerHTML='';
+  // spacer to align with ruler height
+  const spacer = document.createElement('div');
+  spacer.style.height='26px';
+  spacer.style.borderBottom='1px solid var(--border)';
+  trackHeaders.appendChild(spacer);
+  tracks.forEach(t=>{
+    const div = document.createElement('div');
+    div.className='trackHeader';
+    const input = document.createElement('input');
+    input.value = t.name;
+    input.oninput = ()=>{ t.name = input.value; };
+    const btnAdd = document.createElement('button');
+    btnAdd.textContent='➕ عنصر لهذا المسار';
+    btnAdd.style.fontSize='10px';
+    btnAdd.onclick = ()=>addClip(t.id);
+    div.appendChild(input);
+    div.appendChild(btnAdd);
+    trackHeaders.appendChild(div);
+  });
+}
+
+function renderTracks(){
+  // clear all but playhead
+  [...tracksArea.querySelectorAll('.track')].forEach(e=>e.remove());
+  tracksArea.style.width = (totalDuration*pxPerSec)+'px';
+  tracks.forEach((t,i)=>{
+    const trackDiv = document.createElement('div');
+    trackDiv.className='track';
+    trackDiv.style.top = (i*64)+'px';
+    trackDiv.style.width = (totalDuration*pxPerSec)+'px';
+    trackDiv.dataset.trackId = t.id;
+    tracksArea.appendChild(trackDiv);
+  });
+  tracksArea.style.height = (tracks.length*64)+'px';
+  renderClips();
+}
+
+function renderClips(){
+  [...tracksArea.querySelectorAll('.clip')].forEach(e=>e.remove());
+  clips.forEach(c=>{
+    const idx = tracks.findIndex(t=>t.id===c.trackId);
+    if(idx<0) return;
+    const div = document.createElement('div');
+    div.className='clip'+(c.id===selectedClipId?' selected':'');
+    div.style.left = (c.start*pxPerSec)+'px';
+    div.style.width = (c.dur*pxPerSec)+'px';
+    div.style.top = (idx*64+6)+'px';
+    div.dataset.clipId = c.id;
+    div.innerHTML = `<div class="label">${c.name} (${c.dur.toFixed(1)}s)</div>
+      <div class="handle left"></div><div class="handle right"></div>`;
+    tracksArea.appendChild(div);
+  });
+}
+
+function renderAll(){
+  renderTrackHeaders();
+  renderRuler();
+  renderTracks();
+}
+
+// ---- Drag & Resize clips ----
+let dragInfo=null;
+tracksArea.addEventListener('mousedown',(e)=>{
+  const clipEl = e.target.closest('.clip');
+  if(!clipEl) return;
+  const clipId = +clipEl.dataset.clipId;
+  const clip = clips.find(c=>c.id===clipId);
+  selectedClipId = clipId;
+  renderClips();
+  const scrollEl = document.getElementById('timelineScroll');
+  const startMouseX = e.clientX;
+  if(e.target.classList.contains('handle')){
+    const isRight = e.target.classList.contains('right');
+    dragInfo = {mode: isRight?'resize-right':'resize-left', clip, startMouseX, origStart:clip.start, origDur:clip.dur};
+  } else {
+    dragInfo = {mode:'move', clip, startMouseX, origStart:clip.start,
+      trackIdx: tracks.findIndex(t=>t.id===clip.trackId)};
+  }
+  e.preventDefault();
+});
+
+window.addEventListener('mousemove',(e)=>{
+  if(!dragInfo) return;
+  const dx = e.clientX - dragInfo.startMouseX;
+  const dSec = dx/pxPerSec;
+  const clip = dragInfo.clip;
+  if(dragInfo.mode==='move'){
+    clip.start = snap(dragInfo.origStart + dSec);
+    // vertical track switching
+    const tracksAreaRect = tracksArea.getBoundingClientRect();
+    const relY = e.clientY - tracksAreaRect.top;
+    let newIdx = Math.floor(relY/64);
+    newIdx = Math.max(0, Math.min(tracks.length-1, newIdx));
+    if(tracks[newIdx]) clip.trackId = tracks[newIdx].id;
+  } else if(dragInfo.mode==='resize-right'){
+    let newDur = dragInfo.origDur + dSec;
+    newDur = snap(newDur);
+    clip.dur = Math.max(gridSec, newDur);
+  } else if(dragInfo.mode==='resize-left'){
+    let newStart = snap(dragInfo.origStart + dSec);
+    const end = dragInfo.origStart + dragInfo.origDur;
+    newStart = Math.min(newStart, end-gridSec);
+    clip.dur = end - newStart;
+    clip.start = newStart;
+  }
+  renderClips();
+});
+window.addEventListener('mouseup',()=>{ dragInfo=null; });
+
+// ---- Playhead ----
+let playheadTime = 0;
+let playing=false;
+let playRAF=null, playLastTs=null;
+
+function setPlayheadTime(t){
+  playheadTime = Math.max(0, Math.min(totalDuration, t));
+  playhead.style.left = (playheadTime*pxPerSec)+'px';
+  timeLabel.textContent = fmtTime(playheadTime);
+}
+
+document.getElementById('timelineScroll').addEventListener('mousedown', (e)=>{
+  if(e.target.closest('.clip')) return;
+  const rulerRect = ruler.getBoundingClientRect();
+  const scrollEl = document.getElementById('timelineScroll');
+  const x = e.clientX - rulerRect.left + scrollEl.scrollLeft;
+  setPlayheadTime(x/pxPerSec);
+});
+
+document.getElementById('playBtn').onclick = ()=>{
+  playing = !playing;
+  document.getElementById('playBtn').textContent = playing? '⏸️ إيقاف':'▶️ تشغيل';
+  if(playing){
+    playLastTs=null;
+    playRAF = requestAnimationFrame(step);
+  } else {
+    cancelAnimationFrame(playRAF);
+  }
+};
+function step(ts){
+  if(!playing) return;
+  if(playLastTs!=null){
+    const dt = (ts-playLastTs)/1000;
+    setPlayheadTime(playheadTime+dt);
+    if(playheadTime>=totalDuration){ playing=false; document.getElementById('playBtn').textContent='▶️ تشغيل'; return; }
+  }
+  playLastTs=ts;
+  playRAF = requestAnimationFrame(step);
+}
+
+// ---- Toolbar events ----
+document.getElementById('addTrack').onclick = ()=>addTrack();
+document.getElementById('addClip').onclick = ()=>addClip(selectedTrackId());
+document.getElementById('delClip').onclick = deleteSelected;
+document.getElementById('zoom').oninput = (e)=>{ pxPerSec=+e.target.value; renderAll(); setPlayheadTime(playheadTime); };
+document.getElementById('gridSize').oninput = (e)=>{ gridSec = (+e.target.value)/40; };
+document.getElementById('snapToggle').onchange = (e)=>{ snapEnabled = e.target.checked; };
+
+function selectedTrackId(){
+  if(selectedClipId!=null){
+    const c = clips.find(c=>c.id===selectedClipId);
+    if(c) return c.trackId;
+  }
+  return tracks[0] && tracks[0].id;
+}
+
+window.addEventListener('keydown',(e)=>{
+  if(e.key==='Delete' || e.key==='Backspace'){
+    if(document.activeElement.tagName!=='INPUT') deleteSelected();
+  }
+});
+
+// ---- init ----
+gridSec = 20/40;
+addTrack('فيديو');
+addTrack('صوت');
+addTrack('نص');
+addClip(tracks[0].id);
+addClip(tracks[1].id);
+renderAll();
+setPlayheadTime(0);
+</script>
+</body>
+</html>
